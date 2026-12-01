@@ -37,7 +37,6 @@ public:
     const std::string& cfg_path,
     const std::string& state_path,
     int n_atoms);
-  ~TorchOPES() override;
 
   void compute(
     Box& box,
@@ -49,7 +48,11 @@ public:
 
   bool should_stop() const;
   int current_status() const { return status_; }
-  void checkpoint();
+  void begin_run(Box& box, const GPU_Vector<double>& positions);
+  bool checkpoint_due() const;
+  bool has_unsaved_step() const { return state_dirty_; }
+  std::string atomic_restart_path() const { return config_.state_path + ".xyz"; }
+  void checkpoint(Box& box, const std::vector<double>& full_step_positions);
 
   static std::unique_ptr<TorchOPES>
   parse_OPES(const char** param, int num_param, int number_of_atoms);
@@ -59,6 +62,9 @@ private:
   void initialize_state();
   void load_state(const std::string& state_path);
   void update_state(const torch::Dict<std::string, torch::Tensor>& output);
+  void apply_bias(
+    const torch::Tensor& bias, const torch::Tensor& force, const torch::Tensor& virial,
+    GPU_Vector<double>& potentials, GPU_Vector<double>& forces, GPU_Vector<double>& virials);
   void compute_large_box(Box& box, const GPU_Vector<double>& positions);
   void get_neighbor_list(Box& box, const GPU_Vector<double>& positions);
   void box_to_tri(Box& box);
@@ -69,12 +75,15 @@ private:
   int n_atoms_ = 0;
   int now_step_ = 0;
   int status_ = 0;
-  bool initialized_ = false;
   bool state_dirty_ = false;
   bool restart_force_refresh_pending_ = false; // suppress exactly one pre-loop state update
   OPESConfig config_;
   std::unique_ptr<GASModelRunner> model_runner_;
   std::unordered_map<std::string, torch::Tensor> state_;
+  torch::Tensor applied_bias_, applied_force_, applied_virial_;
+  torch::Tensor restart_positions_, restart_cell_;
+  std::vector<torch::Tensor> checkpoint_tensors_;
+  torch::Tensor checkpoint_counters_;
 
   std::vector<double> cpu_box_;
   GPU_Vector<int> cell_count_;

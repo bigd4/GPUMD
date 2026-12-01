@@ -28,9 +28,10 @@ Run simulation according to the inputs in the run.in file.
 #include <stdexcept>
 
 namespace {
-void gpu_sampling_dump_restart(Box& box, std::vector<Group>& group, Atom& atom)
+void gpu_sampling_dump_restart(
+  Box& box, std::vector<Group>& group, Atom& atom, const std::string& path = "restart.xyz")
 {
-  FILE* fid = my_fopen("restart.xyz", "w");
+  FILE* fid = my_fopen(path.c_str(), "w");
 
   const int number_of_atoms = atom.number_of_atoms;
 
@@ -86,8 +87,9 @@ void gpu_sampling_dump_restart(Box& box, std::vector<Group>& group, Atom& atom)
     fprintf(fid, "\n");
   }
 
-  fflush(fid);
-  fclose(fid);
+  const bool write_failed = ferror(fid) != 0;
+  if (fclose(fid) != 0 || write_failed)
+    throw std::runtime_error("Failed writing atomic restart: " + path);
 }
 } // namespace
 
@@ -177,6 +179,12 @@ void GSRun::perform_a_run()
   mc.initialize();
   measure.initialize(number_of_steps, time_step, integrate, group, atom, box, force);
 
+  if (p_opes)
+    p_opes->begin_run(box, atom.position_per_atom);
+  const auto save_opes_pair = [&]() {
+    gpu_sampling_dump_restart(box, group, atom, p_opes->atomic_restart_path() + ".tmp");
+    p_opes->checkpoint(box, atom.cpu_position_per_atom);
+  };
   if (integrate.type >= 31) {
     for (int k = 0; k < integrate.number_of_beads; ++k) {
       force.compute(
@@ -273,12 +281,16 @@ void GSRun::perform_a_run()
       p_cv_monitor->process(box, atom.position_per_atom, step + 1);
     }
 
-    if (p_opes && p_opes->should_stop()) {
-      printf("[OPES] Terminal flooding/path status %d reached; exact OPES and atomic restart states are being saved.\n", p_opes->current_status());
-      fflush(stdout);
-      p_opes->checkpoint();
-      gpu_sampling_dump_restart(box, group, atom);
-      break;
+    if (p_opes) {
+      if (p_opes->should_stop()) {
+        printf("[OPES] Terminal flooding/path status %d reached; exact OPES and atomic restart states are being saved.\n", p_opes->current_status());
+        fflush(stdout);
+        save_opes_pair();
+        gpu_sampling_dump_restart(box, group, atom);
+        break;
+      }
+      if (p_opes->checkpoint_due())
+        save_opes_pair();
     }
 
     int base = (10 <= number_of_steps) ? (number_of_steps / 10) : 1;
@@ -307,6 +319,8 @@ void GSRun::perform_a_run()
     }
   }
 
+  if (p_opes && p_opes->has_unsaved_step())
+    save_opes_pair();
   print_line_1();
   const auto time_finish = std::chrono::high_resolution_clock::now();
   const std::chrono::duration<double> time_used = time_finish - time_begin;

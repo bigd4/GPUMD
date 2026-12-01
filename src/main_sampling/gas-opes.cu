@@ -1,18 +1,22 @@
 #include "gas-opes.cuh"
 #include "gas-neighbor-list.cuh"
 #include "model/read_xyz.cuh"
+#include <c10/cuda/CUDAStream.h>
+#include <algorithm>
 #include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
 namespace {
 
 constexpr int OPES_STATE_VERSION = 1;
+constexpr int OPES_CHECKPOINT_VERSION = 2;
 constexpr const char* STATE_KEYS[] = {
   "opes_kernel_centers",
   "opes_kernel_sigmas",
@@ -22,6 +26,32 @@ constexpr const char* STATE_KEYS[] = {
   "opes_av_cv",
   "opes_av_m2",
   "opes_state_metadata"};
+
+int read_integer(torch::serialize::InputArchive& archive, const char* key)
+{
+  torch::Tensor value;
+  archive.read(key, value);
+  if (value.dim() != 0 || value.scalar_type() != torch::kInt64) {
+    throw std::runtime_error(std::string("Invalid OPES checkpoint integer: ") + key);
+  }
+  const auto number = value.item<int64_t>();
+  if (number < std::numeric_limits<int>::min() || number > std::numeric_limits<int>::max()) {
+    throw std::runtime_error(std::string("Out-of-range OPES checkpoint integer: ") + key);
+  }
+  return static_cast<int>(number);
+}
+
+torch::Tensor read_applied(
+  torch::serialize::InputArchive& archive, const char* key, at::IntArrayRef shape)
+{
+  torch::Tensor value;
+  archive.read(key, value);
+  if (value.sizes() != shape || value.scalar_type() != torch::kFloat64 ||
+      !torch::isfinite(value).all().item<bool>()) {
+    throw std::runtime_error(std::string("Invalid OPES checkpoint tensor: ") + key);
+  }
+  return value.to(torch::kCUDA);
+}
 
 std::string trim(std::string value)
 {
@@ -169,7 +199,6 @@ TorchOPES::TorchOPES(const std::string& model_path, const std::string& cfg_path,
 {
   initialize(model_path, cfg_path);
   initialize_state();
-  initialized_ = true;
 }
 
 TorchOPES::TorchOPES(
@@ -182,18 +211,6 @@ TorchOPES::TorchOPES(
   initialize(model_path, cfg_path);
   config_.state_path = state_path;
   load_state(state_path);
-  initialized_ = true;
-}
-
-TorchOPES::~TorchOPES()
-{
-  if (initialized_ && state_dirty_) {
-    try {
-      checkpoint();
-    } catch (const std::exception& error) {
-      std::cerr << "[OPES-Warn] Final checkpoint failed: " << error.what() << std::endl;
-    }
-  }
 }
 
 void TorchOPES::initialize(const std::string& model_path, const std::string& cfg_path)
@@ -233,7 +250,6 @@ void TorchOPES::initialize_state()
   }
   now_step_ = 0;
   status_ = 0;
-  state_dirty_ = true;
 }
 
 void TorchOPES::load_state(const std::string& path)
@@ -245,9 +261,9 @@ void TorchOPES::load_state(const std::string& path)
     archive.read(key, tensor);
     state_[key] = tensor.to(torch::kCUDA);
   }
-  torch::Tensor step;
-  archive.read("next_step", step);
-  now_step_ = step.item<int64_t>();
+  now_step_ = read_integer(archive, "next_step");
+  if (now_step_ < 0)
+    throw std::runtime_error("Negative OPES checkpoint next_step.");
   const auto scalars = state_.at("opes_state_scalars");
   if (scalars.numel() < 14 || std::lround(scalars[13].item<double>()) != OPES_STATE_VERSION) {
     throw std::runtime_error("Unsupported OPES checkpoint state version: " + path);
@@ -287,35 +303,142 @@ void TorchOPES::load_state(const std::string& path)
       "OPES checkpoint scientific/algorithmic settings do not match the loaded model.");
   }
   state_["opes_state_scalars"][12] = 0.0;
-  // GPUMD evaluates forces once before entering the integration loop.  For a
-  // loaded paired checkpoint, that position has already advanced OPES state
-  // in the preceding run.  Recompute its force, but discard the model's state
-  // update and do not advance/log the OPES step a second time.
+  const auto keys = archive.keys();
+  if (std::find(keys.begin(), keys.end(), "opes_checkpoint_version") != keys.end()) {
+    if (read_integer(archive, "opes_checkpoint_version") != OPES_CHECKPOINT_VERSION)
+      throw std::runtime_error("Unsupported OPES checkpoint format: " + path);
+    if (now_step_ == 0 || read_integer(archive, "applied_step") != now_step_ - 1)
+      throw std::runtime_error("Inconsistent OPES checkpoint applied_step and next_step.");
+    status_ = read_integer(archive, "applied_status");
+    applied_bias_ = read_applied(archive, "applied_bias", {});
+    applied_force_ = read_applied(archive, "applied_force", {n_atoms_, 3});
+    applied_virial_ = read_applied(archive, "applied_virial", {9});
+    restart_positions_ = read_applied(archive, "restart_positions", {n_atoms_, 3});
+    restart_cell_ = read_applied(archive, "restart_cell", {3, 3});
+    std::cout << "[OPES-Info] Restored checkpoint with applied bias at next step " << now_step_
+              << " from " << path << std::endl;
+  } else {
+    for (const auto& key : keys) {
+      if (key.rfind("applied_", 0) == 0 || key.rfind("restart_", 0) == 0)
+        throw std::runtime_error("Missing OPES checkpoint format version: " + path);
+    }
+    std::cerr << "[OPES-Warn] Legacy checkpoint has no saved applied bias. Recomputing the "
+                 "initial force from stored kernels; a deposition-step continuation may differ "
+                 "from an uninterrupted trajectory." << std::endl;
+  }
   restart_force_refresh_pending_ = true;
-  std::cout << "[OPES-Info] Exact state restored from " << path << " at next step " << now_step_
-            << std::endl;
   state_dirty_ = false;
 }
 
-void TorchOPES::checkpoint()
+void TorchOPES::begin_run(Box& box, const GPU_Vector<double>& positions)
 {
+  if (!applied_force_.defined())
+    return;
+  // Check the complete atomic restart before Force::compute rewraps positions.
+  box_to_tri(box);
+  const auto cell = torch::from_blob(cpu_box_.data(), {3, 3}, torch::kFloat64);
+  const auto current = from_cuda_memory((double*)positions.data(), positions.size())
+                         .reshape({3, -1}).transpose(0, 1);
+  if (!torch::equal(current, restart_positions_.to(torch::kCUDA)) ||
+      !torch::equal(cell, restart_cell_.cpu()))
+    throw std::runtime_error("OPES checkpoint geometry does not match the atomic restart.");
+  restart_force_refresh_pending_ = true;
+}
+
+bool TorchOPES::checkpoint_due() const
+{
+  return state_dirty_ && config_.state_interval > 0 && now_step_ > 1 &&
+         (now_step_ - 1) % config_.state_interval == 0;
+}
+
+void TorchOPES::checkpoint(Box& box, const std::vector<double>& full_step_positions)
+{
+  torch::NoGradGuard no_grad;
+  box_to_tri(box);
+  const auto positions = torch::from_blob(
+    const_cast<double*>(full_step_positions.data()), {3, n_atoms_}, torch::kFloat64).transpose(0, 1);
+  const auto cell = torch::from_blob(cpu_box_.data(), {3, 3}, torch::kFloat64);
   const std::string temporary = config_.state_path + ".tmp";
+  using NamedTensor = std::pair<const char*, torch::Tensor>;
+  std::vector<NamedTensor> fields;
+  fields.reserve(std::size(STATE_KEYS) + 5);
+  for (const char* key : STATE_KEYS)
+    fields.emplace_back(key, state_.at(key));
+  fields.emplace_back("applied_bias", applied_bias_);
+  fields.emplace_back("applied_force", applied_force_);
+  fields.emplace_back("applied_virial", applied_virial_);
+  fields.emplace_back("restart_positions", positions);
+  fields.emplace_back("restart_cell", cell);
+
+  // Every key keeps its own shape and dtype. Views of a common backing tensor
+  // allow Torch's archive writer to emit one storage record per dtype.
+  const bool same_layout = checkpoint_counters_.defined() && std::equal(
+    fields.begin(), fields.end(), checkpoint_tensors_.begin(), checkpoint_tensors_.end(),
+    [](const NamedTensor& field, const torch::Tensor& host) {
+      return field.second.sizes() == host.sizes() && field.second.scalar_type() == host.scalar_type() &&
+             (!field.second.is_non_overlapping_and_dense() || field.second.strides() == host.strides());
+    });
+  if (!same_layout) {
+    std::vector<torch::Tensor> views;
+    views.reserve(fields.size());
+    std::unordered_map<at::ScalarType, int64_t> sizes, offsets;
+    std::unordered_map<at::ScalarType, torch::Tensor> storage;
+    for (const auto& field : fields)
+      sizes[field.second.scalar_type()] += field.second.numel();
+    for (const auto& entry : sizes) {
+      storage[entry.first] = torch::empty(
+        {entry.second}, torch::TensorOptions().dtype(entry.first).device(torch::kCPU).pinned_memory(true));
+    }
+    for (const auto& field : fields) {
+      const auto dtype = field.second.scalar_type();
+      auto slice = storage.at(dtype).narrow(0, offsets[dtype], field.second.numel());
+      auto view = field.second.is_non_overlapping_and_dense()
+        ? slice.as_strided(field.second.sizes(), field.second.strides())
+        : slice.view(field.second.sizes());
+      offsets[dtype] += field.second.numel();
+      views.push_back(view);
+    }
+    checkpoint_counters_ = torch::empty({4}, torch::kInt64);
+    checkpoint_tensors_ = std::move(views);
+  }
+  auto* counters = checkpoint_counters_.data_ptr<int64_t>();
+  counters[0] = now_step_;
+  counters[1] = OPES_CHECKPOINT_VERSION;
+  counters[2] = now_step_ - 1;
+  counters[3] = status_;
   torch::serialize::OutputArchive archive;
-  for (const char* key : STATE_KEYS) {
-    archive.write(key, state_.at(key).detach().to(torch::kCPU));
-  }
-  archive.write("next_step", torch::tensor(static_cast<int64_t>(now_step_), torch::kInt64));
+  for (size_t i = 0; i < fields.size(); ++i)
+    checkpoint_tensors_[i].copy_(fields[i].second, /*non_blocking=*/true);
+  for (size_t i = 0; i < std::size(STATE_KEYS); ++i)
+    archive.write(fields[i].first, checkpoint_tensors_[i]);
+  archive.write("next_step", checkpoint_counters_[0]);
+  archive.write("opes_checkpoint_version", checkpoint_counters_[1]);
+  archive.write("applied_step", checkpoint_counters_[2]);
+  archive.write("applied_status", checkpoint_counters_[3]);
+  for (size_t i = std::size(STATE_KEYS); i < fields.size(); ++i)
+    archive.write(fields[i].first, checkpoint_tensors_[i]);
+  c10::cuda::getCurrentCUDAStream().synchronize();
   archive.save_to(temporary);
-  std::error_code error;
-  std::filesystem::rename(temporary, config_.state_path, error);
-  if (error) {
-    std::filesystem::remove(config_.state_path, error);
-    error.clear();
-    std::filesystem::rename(temporary, config_.state_path, error);
+  const auto atoms = atomic_restart_path();
+  const auto previous = atoms + ".previous";
+  const bool had_atoms = std::filesystem::exists(atoms);
+  if (had_atoms) {
+    if (!std::filesystem::is_regular_file(atoms))
+      throw std::runtime_error("OPES atomic restart path is not a regular file: " + atoms);
+    std::filesystem::rename(atoms, previous);
   }
-  if (error) {
-    throw std::runtime_error("Cannot atomically install OPES checkpoint: " + error.message());
+  try {
+    std::filesystem::rename(atoms + ".tmp", atoms);
+    std::filesystem::rename(temporary, config_.state_path);
+  } catch (...) {
+    if (had_atoms)
+      std::filesystem::rename(previous, atoms);
+    throw;
   }
+  if (had_atoms)
+    std::filesystem::remove(previous);
+  restart_positions_ = checkpoint_tensors_[std::size(STATE_KEYS) + 3];
+  restart_cell_ = checkpoint_tensors_[std::size(STATE_KEYS) + 4];
   state_dirty_ = false;
 }
 
@@ -327,7 +450,6 @@ void TorchOPES::update_state(const torch::Dict<std::string, torch::Tensor>& outp
     }
     state_[key] = output.at(key);
   }
-  state_dirty_ = true;
 }
 
 void TorchOPES::compute_large_box(Box& box, const GPU_Vector<double>& positions)
@@ -480,6 +602,11 @@ void TorchOPES::compute(
 {
   if (positions.size() / 3 != n_atoms_)
     throw std::runtime_error("n_atoms in OPES GAScfg differs from model.xyz.");
+  if (restart_force_refresh_pending_ && applied_force_.defined()) {
+    apply_bias(applied_bias_, applied_force_, applied_virial_, potentials, forces, virial);
+    restart_force_refresh_pending_ = false;
+    return;
+  }
   box_to_tri(box);
   get_neighbor_list(box, positions);
 
@@ -496,18 +623,8 @@ void TorchOPES::compute(
     torch::TensorOptions().dtype(torch::kInt).device(torch::kCUDA));
   auto side_array = gas_neighbor::to_side_array(nl, n_atoms_);
   auto position = from_cuda_memory((double*)positions.data(), positions.size())
-                    .detach()
-                    .clone()
-                    .reshape({3, -1})
-                    .transpose(0, 1);
-  auto force = from_cuda_memory(forces.data(), positions.size()).reshape({3, -1}).transpose(0, 1);
-  auto potential = from_cuda_memory(potentials.data(), n_atoms_);
-  auto atom_virial = from_cuda_memory(virial.data(), positions.size() * 3)
-                        .reshape({9, -1})
-                        .transpose(0, 1);
-  auto cell = torch::from_blob(cpu_box_.data(), {9}, torch::kFloat64)
-                .to(torch::kCUDA)
-                .reshape({3, 3});
+                    .detach().clone().reshape({3, -1}).transpose(0, 1);
+  auto cell = torch::from_blob(cpu_box_.data(), {3, 3}, torch::kFloat64).to(torch::kCUDA);
 
   torch::Dict<std::string, torch::Tensor> inputs;
   inputs.insert("positions", position);
@@ -522,25 +639,18 @@ void TorchOPES::compute(
   const int evaluated_step = now_step_;
   auto output = model_runner_->run(inputs);
   status_ = output.at("status").item<int64_t>();
-  if (!restart_force_refresh_pending_)
-    update_state(output);
   const auto bias = output.at("bias");
-  potential += bias.unsqueeze(0) / n_atoms_;
-  force += output.at("forces");
-  atom_virial += output.at("virial").unsqueeze(0) / n_atoms_;
-  torch::cuda::synchronize();
+  const auto bias_force = output.at("forces");
+  const auto bias_virial = output.at("virial");
+  apply_bias(bias, bias_force, bias_virial, potentials, forces, virial);
 
   if (restart_force_refresh_pending_) {
     restart_force_refresh_pending_ = false;
     return;
   }
 
-  if (evaluated_step % config_.common.cv_log_interval == 0)
-    log_colvar(output, evaluated_step);
-  log_kernel(output, evaluated_step);
-
   const bool capacity_exceeded =
-    state_.at("opes_state_scalars")[12].item<double>() > 0.5;
+    output.at("opes_state_scalars")[12].item<double>() > 0.5;
   if (capacity_exceeded) {
     // The model rolled back the attempted update.  Do not overwrite the last
     // paired OPES/atomic checkpoint: this failure is detected after the MD
@@ -551,14 +661,31 @@ void TorchOPES::compute(
     throw std::runtime_error(
       "OPES kernel capacity exceeded and the attempted update was rolled back. "
       "The last paired checkpoint was preserved; increase opes_max_kernels and restart "
-      "from the matching OPES_STATE.pt plus atomic restart.xyz.");
+      "from " + config_.state_path + " and " + atomic_restart_path() + ".");
   }
+  if (evaluated_step % config_.common.cv_log_interval == 0)
+    log_colvar(output, evaluated_step);
+  log_kernel(output, evaluated_step);
+  update_state(output);
+  // Retain the output storage. Transfers to the host occur only on a checkpoint.
+  applied_bias_ = bias.detach();
+  applied_force_ = bias_force.detach();
+  applied_virial_ = bias_virial.detach();
   ++now_step_;
-  if (
-    config_.state_interval > 0 && evaluated_step > 0 &&
-    evaluated_step % config_.state_interval == 0) {
-    checkpoint();
-  }
+  state_dirty_ = true;
+}
+
+void TorchOPES::apply_bias(
+  const torch::Tensor& bias, const torch::Tensor& force, const torch::Tensor& virial,
+  GPU_Vector<double>& potentials, GPU_Vector<double>& forces, GPU_Vector<double>& virials)
+{
+  auto potential = from_cuda_memory(potentials.data(), n_atoms_);
+  auto atom_force = from_cuda_memory(forces.data(), 3 * n_atoms_).reshape({3, -1}).transpose(0, 1);
+  auto atom_virial = from_cuda_memory(virials.data(), 9 * n_atoms_).reshape({9, -1}).transpose(0, 1);
+  potential += bias.unsqueeze(0) / n_atoms_;
+  atom_force += force;
+  atom_virial += virial.unsqueeze(0) / n_atoms_;
+  torch::cuda::synchronize();
 }
 
 bool TorchOPES::should_stop() const
