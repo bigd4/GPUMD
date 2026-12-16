@@ -17,10 +17,12 @@ jobs:
         run: |
           apt-get update
           apt-get -y upgrade
-          apt-get install -y build-essential libssl-dev libzstd-dev
+          apt-get install -y build-essential libssl-dev libzstd-dev python3-dev
 
       - name: Install Python dependencies
         run: |
+          # setup-python's compiler flags may use a host-only prefix inside the container.
+          export CPATH=/usr/include/python3.10
           # The regression fixtures include NEP3 models.
           python3 -m pip install setuptools wheel pybind11 numpy
           python3 -m pip install --no-build-isolation calorine==3.5 pytest zstandard pandas
