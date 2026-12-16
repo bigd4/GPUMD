@@ -48,11 +48,8 @@ diff -q thermo.out thermo1.out
 rm thermo.out
 cd ../..
 
-echo "#### carbon_observe"
-pytest gpumd/carbon_average/test-average.py
-
-echo "#### carbon_observe"
-pytest gpumd/carbon_observe/test-observe.py
+echo "#### dump_observer"
+pytest gpumd/dump_observer/test_dump_observer.py
 
 echo "#### gpucfneb"
 pytest gpumd/gpucfneb/test_gpucfneb.py

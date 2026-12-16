@@ -5,9 +5,9 @@ on: [pull_request]
 jobs:
   Integration_Test:
     runs-on: ubuntu-latest
-    container: 
+    container:
       image: nvidia/cuda:12.2.0-devel-ubuntu22.04
-  
+
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -17,13 +17,35 @@ jobs:
         run: |
           apt-get update
           apt-get -y upgrade
-          apt-get install -y build-essential
-           
-      - name: Install python dependencies
-        run: python3 -m pip install calorine pytest
+          apt-get install -y build-essential libssl-dev libzstd-dev python3-dev
+
+      - name: Install Python dependencies
+        run: |
+          # setup-python's compiler flags may use a host-only prefix inside the container.
+          export CPATH=/usr/include/python3.10
+          # The regression fixtures include NEP3 models.
+          python3 -m pip install setuptools wheel pybind11 numpy
+          python3 -m pip install --no-build-isolation calorine==3.5 pytest zstandard pandas
+          python3 -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 
       - name: Build with Make, with DDEBUG
         run: cd src && make CFLAGS="-std=c++14 -O3 -arch=sm_60 -DDEBUG"
 
-      - name: Run integration test
-        run: cd tests && pytest  # This requires a GPU runner
+      - name: Collect the full suite including both CFNEB drivers
+        run: cd tests && python3 -m pytest --collect-only -q
+
+      - name: Run CPU integration tests
+        run: cd tests && python3 -m pytest -q --ignore=gpumd --ignore=gpusampling
+
+      - name: Check for a CUDA device
+        id: cuda
+        run: |
+          if [ -e /dev/nvidiactl ] || [ -e /dev/dxg ] || command -v nvidia-smi >/dev/null; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No CUDA device on this runner. Run the GPUMD and GPU-Sampling suites on a GPU before merging."
+          fi
+
+      - name: Run GPUMD and GPU-Sampling integration tests on CUDA
+        if: steps.cuda.outputs.available == 'true'
+        run: cd tests && python3 -m pytest -q gpumd gpusampling

@@ -34,6 +34,9 @@ The driver class calculating force and related quantities.
 #include "ilp_tersoff.cuh"
 #include "lj.cuh"
 #include "nep.cuh"
+#ifdef USE_GAS
+#include "main_sampling/gas-nep.cuh"
+#endif
 #include "nep_multigpu.cuh"
 #include "nep_charge.cuh"
 #include "potential.cuh"
@@ -549,6 +552,17 @@ void Force::compute(
              multiple_potentials_mode_.compare("sum") == 0) {
     // Calculate average potential, force and virial per atom.
     for (int i = 0; i < potentials.size(); i++) {
+#ifdef USE_GAS
+      // Only the immediately preceding NEP in a two-potential sum can supply
+      // a list for the exact same positions, atom ordering and cell.
+      if (i == 1 && potentials.size() == 2 && multiple_potentials_mode_ == "sum" &&
+          !is_fcp && potentials[0]->nep_model_type == 0 &&
+          gas_after_nep(
+            potentials[i].get(), dynamic_cast<const NEP*>(potentials[0].get()), box, type,
+            position_per_atom, potential_per_atom, force_per_atom, virial_per_atom)) {
+        continue;
+      }
+#endif
       // potential->compute automatically adds the properties
       if (3 == potentials[i]->nep_model_type) {
         potentials[i]->compute(
@@ -838,6 +852,17 @@ void Force::compute(
              multiple_potentials_mode_.compare("sum") == 0) {
     // Calculate average potential, force and virial per atom.
     for (int i = 0; i < potentials.size(); i++) {
+#ifdef USE_GAS
+      // Only the immediately preceding NEP in a two-potential sum can supply
+      // a list for the exact same positions, atom ordering and cell.
+      if (i == 1 && potentials.size() == 2 && multiple_potentials_mode_ == "sum" &&
+          !is_fcp && potentials[0]->nep_model_type == 0 &&
+          gas_after_nep(
+            potentials[i].get(), dynamic_cast<const NEP*>(potentials[0].get()), box, type,
+            position_per_atom, potential_per_atom, force_per_atom, virial_per_atom)) {
+        continue;
+      }
+#endif
       // potential->compute automatically adds the properties
       if (3 == potentials[i]->nep_model_type) {
         potentials[i]->compute(

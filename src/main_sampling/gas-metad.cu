@@ -1,5 +1,9 @@
 // #ifdef USE_GAS
 #include "gas-metad.cuh"
+#include "gas-nep.cuh"
+#include "force/nep.cuh"
+#include <climits>
+#include <cmath>
 #include "gas-neighbor-list.cuh"
 #include "model/read_xyz.cuh"
 #include <chrono>
@@ -61,10 +65,26 @@ Config load_gas_config_with_defaults(const std::string& cfg_path, int n_atoms)
         effective_config = Config::fromFile(cfg_path, base_config);
         std::cout << "[GAS-Info] GASConfig loaded successfully from " << cfg_path << std::endl;
     } catch (const std::exception& e) {
+        // Preserve the optional default file but never silently replace a
+        // malformed supplied cutoff with the default neighbor search.
+        if (std::ifstream(cfg_path).good()) {
+            throw;
+        }
         std::cerr << "[GAS-Warn] Failed to load GASConfig from " << cfg_path
                   << ", using defaults. Details: " << e.what() << std::endl;
     }
 
+    const double rc = effective_config.neighbor_rc;
+    const int capacity = effective_config.max_neighbors;
+    if (!std::isfinite(rc) || rc < 0 || (rc > 0 && (!std::isfinite(float(rc)) || float(rc) <= 0))) {
+        throw std::runtime_error("neighbor_rc must be finite and nonnegative");
+    }
+    if (n_atoms <= 0 || effective_config.n_atoms != n_atoms || capacity < 0 ||
+        (rc > 0 && capacity == 0) || capacity > INT_MAX / n_atoms ||
+        effective_config.cv_size <= 0 || effective_config.max_cv_nums <= 0 ||
+        effective_config.cv_storage_interval <= 0 || effective_config.cv_log_interval <= 0) {
+        throw std::runtime_error("Invalid GASMD dimensions, capacity or intervals");
+    }
     if (effective_config.cv_log_path.empty()) {
         throw std::runtime_error("GAScfg cv_log_path must not be empty.");
     }
@@ -111,6 +131,15 @@ void TorchMetad::compute_large_box(
   const double rc_cell_list = 0.5 * config.neighbor_rc;
 
   int num_bins[3];
+  // Very small positive cutoffs can overflow the int cell indexing.
+  double cells = 1.0;
+  for (int axis = 0; axis < 3; ++axis) {
+    const double bins = std::floor(box.get_volume() / box.get_area(axis) / rc_cell_list);
+    cells *= bins > 1.0 ? bins : 1.0;
+    if (!std::isfinite(bins) || cells > INT_MAX) {
+      throw std::runtime_error("CV cell grid exceeds safe indexing limits");
+    }
+  }
   box.get_num_bins(rc_cell_list, num_bins);
 
   find_cell_list(
@@ -162,11 +191,13 @@ TorchMetad::TorchMetad(std::string model_path,std::string cfg_path,int n_atoms){
     std::cout << "[GAS-Info] GASCVModel loaded successfully from " << model_path
               << " (" << model_runner->backend() << " backend)" << std::endl;
 
-    cell_count.resize(n_atoms_);
-    cell_count_sum.resize(n_atoms_);
-    cell_contents.resize(n_atoms_);
-    NN_radial.resize(n_atoms_);
-    NL_radial.resize(n_atoms_*config.max_neighbors);
+    if (config.neighbor_rc > 0.0) {
+        cell_count.resize(n_atoms_);
+        cell_count_sum.resize(n_atoms_);
+        cell_contents.resize(n_atoms_);
+        NN_radial.resize(n_atoms_);
+        NL_radial.resize(n_atoms_ * config.max_neighbors);
+    }
 
     torch_cv_traj = torch::empty({config.max_cv_nums,config.cv_size}, torch::dtype(torch::kFloat64).device(torch::kCUDA));
     torch_bias_traj = torch::empty({config.max_cv_nums}, torch::dtype(torch::kFloat64).device(torch::kCUDA));
@@ -196,11 +227,13 @@ TorchMetad::TorchMetad(std::string model_path,std::string cfg_path,std::string g
     std::cout << "[GAS-Info] GASCVModel loaded successfully from " << model_path
               << " (" << model_runner->backend() << " backend)" << std::endl;
 
-    cell_count.resize(n_atoms_);
-    cell_count_sum.resize(n_atoms_);
-    cell_contents.resize(n_atoms_);
-    NN_radial.resize(n_atoms_);
-    NL_radial.resize(n_atoms_*config.max_neighbors);
+    if (config.neighbor_rc > 0.0) {
+        cell_count.resize(n_atoms_);
+        cell_count_sum.resize(n_atoms_);
+        cell_contents.resize(n_atoms_);
+        NN_radial.resize(n_atoms_);
+        NL_radial.resize(n_atoms_ * config.max_neighbors);
+    }
     
     //读取高斯峰历史
     auto history = readFileToVector(gaussian_path);
@@ -273,15 +306,118 @@ void TorchMetad::compute(
   GPU_Vector<double>& forces,
   GPU_Vector<double>& virial)
 {
+    compute_impl(box, type, positions, potentials, forces, virial, nullptr);
+}
+
+bool gas_after_nep(
+  Potential* candidate, const NEP* source, Box& box, const GPU_Vector<int>& type,
+  const GPU_Vector<double>& positions, GPU_Vector<double>& potentials,
+  GPU_Vector<double>& forces, GPU_Vector<double>& virial)
+{
+  auto* bias = dynamic_cast<TorchMetad*>(candidate);
+  if (!source || !bias) {
+    return false;
+  }
+  bias->compute_impl(box, type, positions, potentials, forces, virial, source);
+  return true;
+}
+
+// Preserve the strict comparison and double-precision MIC used by the GAS
+// cell list. Never expose the physical potential's storage to a model.
+static __global__ void filter_nep_for_cv(
+  int n, int capacity, int source_capacity, float rc, Box box, const double* r,
+  const int* counts, const int* ids, int* out_count, int* out_ids)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) {
+    return;
+  }
+  const int count = counts[i];
+  if (count < 0 || count > source_capacity) {
+    out_count[i] = INT_MAX;
+    return;
+  }
+  int emitted = 0;
+  for (int k = 0; k < count; ++k) {
+    const int j = ids[size_t(k) * n + i];
+    if (j < 0 || j >= n || j == i) {
+      out_count[i] = INT_MAX;
+      return;
+    }
+    double x = r[j] - r[i];
+    double y = r[j + n] - r[i + n];
+    double z = r[j + 2 * n] - r[i + 2 * n];
+    apply_mic(box, x, y, z);
+    if (x * x + y * y + z * z < rc * rc) {
+      if (emitted < capacity) {
+        out_ids[size_t(emitted) * n + i] = j;
+      }
+      ++emitted;
+    }
+  }
+  out_count[i] = emitted;
+}
+
+torch::Tensor TorchMetad::make_side_array(
+  Box& box, const GPU_Vector<double>& positions, const NEP* source)
+{
+  const int n = n_atoms_;
+  EdgeRoute route = EdgeRoute::Independent;
+  if (config.neighbor_rc == 0.0) {
+    route = EdgeRoute::None;
+  } else if (config.reuse_nep_neighbors && source &&
+             source->can_supply_cv(box, n, config.neighbor_rc)) {
+    route = EdgeRoute::Filter;
+  }
+  if (route != previous_route) {
+    const char* label = route == EdgeRoute::None ? "none" :
+                        route == EdgeRoute::Filter ? "NEP-filter" : "independent";
+    printf("[GAS-CV] edges=%s rc=%.8g step=%d\n", label, config.neighbor_rc, now_step);
+    previous_route = route;
+  }
+
+  const auto options = torch::TensorOptions().device(torch::kCUDA);
+  if (route == EdgeRoute::None) {
+    return torch::empty({0, 2}, options.dtype(torch::kLong));
+  }
+  if (route == EdgeRoute::Filter) {
+    const auto& radial = source->nep_data;
+    NL_radial.fill(-1);
+    filter_nep_for_cv<<<(n + 127) / 128, 128>>>(
+      n, config.max_neighbors, int(radial.NL_radial.size() / n), float(config.neighbor_rc),
+      box, positions.data(), radial.NN_radial.data(), radial.NL_radial.data(),
+      NN_radial.data(), NL_radial.data());
+    if (cudaGetLastError() != cudaSuccess) {
+      throw std::runtime_error("GASMD NEP filter launch failed");
+    }
+  } else {
+    get_neighbor_list(box, positions);
+  }
+  torch::cuda::synchronize();
+  const auto counts = torch::from_blob(NN_radial.data(), {n}, options.dtype(torch::kInt));
+  const int maximum = counts.max().item<int>();
+  if (maximum == INT_MAX) {
+    throw std::runtime_error("Invalid NEP neighbor count or atom index");
+  }
+  if (maximum > config.max_neighbors) {
+    throw std::runtime_error("GASMD neighbor list exceeded max_neighbors; increase GAScfg capacity.");
+  }
+  auto list = torch::from_blob(NL_radial.data(), {n * config.max_neighbors}, options.dtype(torch::kInt));
+  return gas_neighbor::to_side_array(list, n);
+}
+
+void TorchMetad::compute_impl(
+  Box& box, const GPU_Vector<int>& type, const GPU_Vector<double>& positions,
+  GPU_Vector<double>& potentials, GPU_Vector<double>& forces, GPU_Vector<double>& virial,
+  const NEP* source)
+{
     int dynamic_vector_size = positions.size();
     int n_atoms = dynamic_vector_size/3;
     if(n_atoms_!=n_atoms){
         throw std::invalid_argument("n_atoms in GASMD is inconsistent with the one in model.xyz.");
     }
     this->box_to_tri(box);
-    this->get_neighbor_list(box,positions);
-    // gpu_sum<<<6, 1024>>>(n_atoms, virial.data(), gpu_v_vector.data());
-    torch::cuda::synchronize();
+    auto side_array = make_side_array(box, positions, source);
     //下面的两个量在 gpumd 中为列主序，因此调用transpose
     //保留力和位力的引用，生成坐标和晶格的副本
     torch::Tensor torch_pos = _FromCudaMemory((double*)positions.data(),dynamic_vector_size).detach().clone().reshape({3,-1}).transpose(0,1);
@@ -292,15 +428,6 @@ void TorchMetad::compute(
     // torch::Tensor torch_virial = _FromCudaMemory(gpu_v_vector.data(),6).reshape({-1});//(0 4 8 1 2 5) 顺序
     torch::Tensor torch_virial  = _FromCudaMemory(virial.data(),dynamic_vector_size*3).reshape({9,-1}).transpose(0,1);//(xx yy zz xy xz yz yx zx zy)
     torch::Tensor torch_cell = torch::from_blob(cpu_b_vector.data(), {9}, torch::dtype(torch::kFloat64)).to(torch::kCUDA).reshape({3,3});
-    // 近邻组
-    torch_NN = torch::from_blob(NN_radial.data(), {n_atoms}, torch::TensorOptions().dtype(torch::kInt).device(torch::kCUDA)).reshape(-1);
-    if (torch_NN.max().item<int>() > config.max_neighbors) {
-        throw std::runtime_error(
-          "GASMD neighbor list exceeded max_neighbors; increase GAScfg capacity.");
-    }
-    torch_NL = torch::from_blob(NL_radial.data(), {n_atoms*config.max_neighbors}, torch::TensorOptions().dtype(torch::kInt).device(torch::kCUDA)).reshape(-1);
-    torch::cuda::synchronize();
-    torch::Tensor side_array = gas_neighbor::to_side_array(torch_NL,n_atoms);
     torch::Dict<std::string, torch::Tensor> inputs;
 
     inputs.insert("positions", torch_pos);
@@ -314,6 +441,16 @@ void TorchMetad::compute(
     auto output_dict = this->predict(inputs);
     torch::cuda::synchronize();
     torch_now_cvs = output_dict.at("cv_now");
+    const auto& f = output_dict.at("forces");
+    const auto& v = output_dict.at("virial");
+    const auto& b = output_dict.at("bias");
+    if (torch_now_cvs.dim() != 1 || torch_now_cvs.size(0) != config.cv_size ||
+        f.dim() != 2 || f.size(0) != n_atoms || f.size(1) != 3 ||
+        v.dim() != 1 || v.size(0) != 9 || b.numel() != 1 ||
+        f.device() != torch_pos.device() || v.device() != torch_pos.device() ||
+        b.device() != torch_pos.device() || torch_now_cvs.device() != torch_pos.device()) {
+      throw std::runtime_error("GASMD output shape or device mismatch");
+    }
     bool is_opt = output_dict.contains("delta_cv_save");
     bool is_obs = output_dict.contains("cv_obs");
     if (is_opt) {torch_delta_cv_save = output_dict.at("delta_cv_save");} 

@@ -196,6 +196,7 @@ class Neighbor
 public:
   GPU_Vector<int> NN, NL; // global neighbor list
   void initialize(const double rc, const int num_atoms, const int num_neighbors);
+  bool covers_cv(const Box& box, double requested, double min_rc, double max_rc) const;
   void find_neighbor_global(
     const double rc,
     Box& box, 
@@ -209,6 +210,9 @@ public:
     GPU_Vector<int>& NL_local);
 
 private:
+  // Record the cell at the last global rebuild, not the last force evaluation.
+  double build_cell[9] = {};
+  bool periodic_build = false;
   double skin = 1.0;              // skin distance
   GPU_Vector<int> cell_count;     // for cell list
   GPU_Vector<int> cell_count_sum; // for cell list

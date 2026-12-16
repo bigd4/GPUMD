@@ -24,6 +24,7 @@ struct Config {
     int cv_change_interval = 100;
     int cv_log_interval = 100;
     std::string cv_log_path = "GASCVlog.txt";
+    bool reuse_nep_neighbors = true;
     double neighbor_rc = 5.0;
     int max_neighbors = 256;
     int n_atoms = 0;
@@ -122,7 +123,19 @@ struct Config {
                 }
             }
             if (configMap.find("neighbor_rc") != configMap.end()) {
-                config.neighbor_rc = std::stod(configMap.at("neighbor_rc"));
+                const auto& raw = configMap.at("neighbor_rc");
+                size_t used = 0;
+                config.neighbor_rc = std::stod(raw, &used);
+                if (used != raw.size()) {
+                    throw std::runtime_error("invalid neighbor_rc");
+                }
+            }
+            if (configMap.count("reuse_nep_neighbors")) {
+                const auto& raw = configMap.at("reuse_nep_neighbors");
+                if (raw != "0" && raw != "1") {
+                    throw std::runtime_error("reuse_nep_neighbors expects 0 or 1");
+                }
+                config.reuse_nep_neighbors = raw == "1";
             }
             if (configMap.find("max_neighbors") != configMap.end()) {
                 config.max_neighbors = std::stoi(configMap.at("max_neighbors"));
@@ -148,6 +161,8 @@ struct Config {
         return config;
     }
 };
+
+class NEP;
 
 struct TorchMetad : public Potential
 {
@@ -214,8 +229,14 @@ public:
     }
 
     Config config;
+    void compute_impl(
+        Box&, const GPU_Vector<int>&, const GPU_Vector<double>&, GPU_Vector<double>&,
+        GPU_Vector<double>&, GPU_Vector<double>&, const NEP*);
 
 private:
+    enum class EdgeRoute { Unset, None, Filter, Independent };
+    EdgeRoute previous_route = EdgeRoute::Unset;
+    torch::Tensor make_side_array(Box&, const GPU_Vector<double>&, const NEP*);
 
     bool is_opt=0;
     bool is_obs=0;
@@ -229,8 +250,6 @@ private:
     torch::Tensor torch_cv_traj;
     torch::Tensor torch_bias_traj;
     torch::Tensor torch_bias;
-    torch::Tensor torch_NN;
-    torch::Tensor torch_NL;
     // 存 cell 参数
     // GPU_Vector<double> gpu_v_vector;  // Total Virial (GPU)
     // GPU_Vector<double> gpu_v_factor;  // Scaling factor of the virial (GPU)

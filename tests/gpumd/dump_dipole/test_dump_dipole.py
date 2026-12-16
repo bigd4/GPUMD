@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 from subprocess import CalledProcessError, run
 
 import numpy as np
@@ -7,12 +8,12 @@ from ase.io import read
 from calorine.calculators import CPUNEP, GPUNEP
 
 suite_path = 'gpumd/dump_dipole'
-repo_dir = f'{os.path.expanduser("~")}/repos/GPUMD/'
+repo_dir = Path(__file__).resolve().parents[3]
 test_folder = f'{repo_dir}/tests/gpumd/dump_dipole/self_consistent/'
 
 
 def run_md(params, path, repeat=1):
-    gpumd_command = f'{repo_dir}/src/gpumd'
+    gpumd_command = os.environ.get("GPUMD_EXECUTABLE", f"{repo_dir}/src/gpumd")
     structure = read(f'{test_folder}/model.xyz')
     structure = structure.repeat(repeat)
     calc = GPUNEP(f"{test_folder}/nep.txt", command=gpumd_command)

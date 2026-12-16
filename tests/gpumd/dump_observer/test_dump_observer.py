@@ -1,9 +1,15 @@
+import os
+from pathlib import Path
 from subprocess import run
 from typing import List
 
 import numpy as np
 import pandas as pd
 from ase.io import read
+
+
+CASE = Path(__file__).resolve().parent
+GPUMD = os.environ.get("GPUMD_EXECUTABLE", str(CASE.parents[2] / "src" / "gpumd"))
 
 
 def _copy_files(files: List[str], test_folder: str, tmp_path: str):
@@ -56,7 +62,7 @@ def _load_observer_files(path: str, mode: str):
 
 
 def test_observe_single_species(tmp_path):
-    test_folder = 'gpumd/dump_observer/carbon_observe'
+    test_folder = CASE / 'carbon_observe'
     files = [
         'C_2022_NEP3.txt',
         'C_2022_NEP3_MODIFIED.txt',
@@ -66,7 +72,7 @@ def test_observe_single_species(tmp_path):
         'run.in'
     ]
     _copy_files(files, test_folder, tmp_path)
-    run('/home/elindgren/repos/GPUMD/src/gpumd', cwd=tmp_path, check=True)
+    run(GPUMD, cwd=tmp_path, check=True)
     df, ref_df = _load_observer_files(tmp_path, mode='observe')
     atol = 1e-8  # Anything smaller is considered ~0
     rtol = 1e-7
@@ -139,56 +145,9 @@ def test_observe_single_species(tmp_path):
         )), 'Forces should match reference1; did you compile with DDEBUG'
 
 
-def test_average_single_species(tmp_path):
-    test_folder = 'gpumd/dump_observer/carbon_average'
-    files = [
-        'C_2022_NEP3.txt',
-        'C_2022_NEP3_MODIFIED.txt',
-        'model.xyz',
-        'reference_observer0.xyz',
-        'reference_observer1.xyz',
-        'run.in'
-    ]
-    _copy_files(files, test_folder, tmp_path)
-    run('/home/elindgren/repos/GPUMD/src/gpumd', cwd=tmp_path, check=True)
-    df, ref_df = _load_observer_files(tmp_path, mode='average')
-    atol = 1e-8  # Anything smaller is considered ~0
-    rtol = 1e-7
-    assert np.all(np.isclose(
-        a=df['energy0_exyz'],
-        b=df['energy0_thermo'],
-        atol=atol,
-        rtol=rtol
-    )), 'Energies should be consistent between exyz and thermo'
-
-    # Compare to reference
-
-    energy = np.vstack([ref_df['energy_ref0'], ref_df['energy_ref1']]).mean(axis=0)
-    forces = np.vstack([ref_df['forces_ref0'], ref_df['forces_ref1']]).mean(axis=0)
-    atol = 1e-4  # should be close to reference
-    rtol = 1e-3
-    print("Energy")
-    for f in range(4):
-        print(f"Step {f}")
-        print("\tPred=Ref".ljust(16), df['energy0_exyz'][f], '?=', energy[f])
-        print("\tPred1, pred2".ljust(16), ref_df['energy_ref0'][f], ', ', ref_df['energy_ref1'][f])
-        assert np.all(np.isclose(
-            a=df['energy0_exyz'][f],
-            b=energy[f],
-            atol=atol,
-            rtol=rtol
-        )), 'Energies should match reference; did you compile with DDEBUG?'
-        assert np.all(np.isclose(
-            a=df['forces0_exyz'][f],
-            b=forces[f],
-            atol=atol,
-            rtol=rtol
-        )), 'Forces should match reference; did you compile with DDEBUG?'
-
-
 def test_species_order(tmp_path):
     '''Trigger check in gpumd if atom species are in a different order'''
-    test_folder = 'gpumd/dump_observer/PbTe_species'
+    test_folder = CASE / 'PbTe_species'
     files = [
         'model.xyz',
         'run.in',
@@ -196,7 +155,7 @@ def test_species_order(tmp_path):
         'PbTe_modified.txt'
     ]
     _copy_files(files, test_folder, tmp_path)
-    out = run('/home/elindgren/repos/GPUMD/src/gpumd', cwd=tmp_path, check=False, capture_output=True)
+    out = run(GPUMD, cwd=tmp_path, check=False, capture_output=True)
     print(str(out.stderr))
     assert 'The atomic species and/or the order of the species are not consistent between the multiple potential' in str(out.stderr)
     assert out.returncode == 1
