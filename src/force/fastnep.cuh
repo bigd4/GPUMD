@@ -266,7 +266,6 @@ struct SiteVirial {
     for (int h = 0; h < 9; ++h)
       atomicAdd(a.virial + a.N*order[h]+j, -double(r[h/3])*f[h%3]);
   }
-  __device__ __forceinline__ void finish(const Data&) {}
 };
 
 // Total-only strain derivative at identity. The MIC displacement includes
@@ -310,8 +309,11 @@ struct Scaling {
   }
 };
 
-template<class Shape, class Virial>
-static __global__ void backward(Data a, NEP::ParaMB p, Shape shape)
+// Keep the force arithmetic in the same compiled kernel for both modes.
+// Separate instantiations can round FP32 contractions differently on sm_120.
+// The choice of virial destination is uniform across the entire grid.
+template<class Shape>
+static __global__ void backward(Data a, NEP::ParaMB p, Shape shape, bool reduce)
 {
   constexpr int W = Shape::width, B = 128/W, M = Shape::moments, L = Shape::degree;
   const int nr = shape.radial_count(), na = shape.angular_count();
@@ -336,7 +338,8 @@ static __global__ void backward(Data a, NEP::ParaMB p, Shape shape)
     }
   }
   __syncthreads();
-  Virial virial{};
+  Scaling total{};
+  SiteVirial site;
   const int nb = i < N ? a.count[i] : 0;
   double fx=0., fy=0., fz=0.;
   for (int l = y; l < nb; l += B) {
@@ -391,14 +394,17 @@ static __global__ void backward(Data a, NEP::ParaMB p, Shape shape)
     atomicAdd(a.force+N+j, -double(F[1]));
     atomicAdd(a.force+2*N+j, -double(F[2]));
     float r[3] = {X,Y,Z};
-    virial.edge(a, j, r, F);
+    if (reduce)
+      total.edge(a, j, r, F);
+    else
+      site.edge(a, j, r, F);
   }
   if (i < N) {
     atomicAdd(a.force+i, fx);
     atomicAdd(a.force+N+i, fy);
     atomicAdd(a.force+2*N+i, fz);
   }
-  virial.finish(a);
+  if (reduce) total.finish(a);
 }
 
 template<class Shape>
@@ -420,10 +426,7 @@ static void launch(Data a, const NEP::ParaMB& p, const NEP::ANN& ann, bool reduc
   // or 8*(103+9*90) floats are needed, below 48 KiB including reduction.
   const int W = Shape::width, grid = (a.N+W-1)/W;
   const int bytes = sizeof(float)*W*(shape.nr + shape.na*Shape::moments);
-  if (reduce)
-    backward<Shape, Scaling><<<grid, 128, bytes>>>(a, p, shape);
-  else
-    backward<Shape, SiteVirial><<<grid, 128, bytes>>>(a, p, shape);
+  backward<Shape><<<grid, 128, bytes>>>(a, p, shape, reduce);
   GPU_CHECK_KERNEL
 }
 
