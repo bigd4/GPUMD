@@ -108,6 +108,11 @@ def main():
             parts = {'thermo':np.loadtxt(d/'thermo.out',ndmin=2)}
             if 'compute ' in commands:
                 parts['group'] = np.loadtxt(d/'compute.out',ndmin=2)
+            if case == 'nonlocal':
+                # NVE has no heat baths. Check both trailing columns independently
+                # of the comparison between kernels, including the stock path.
+                assert parts['group'].shape == (3, 6)
+                np.testing.assert_array_equal(parts['group'][:, -2:], np.zeros((3, 2)))
             for file in ('atm.xyz','atoms.xyz','dump.xyz'):
                 if file in commands or (file=='dump.xyz' and 'dump_exyz' in commands):
                     parts[file], parts[file+'_W'] = fields(d/file)
