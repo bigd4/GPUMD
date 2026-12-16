@@ -43,6 +43,7 @@ and declared capacities match. See the [dual-backend deployment guide](doc/aoti.
 * For users and developers:
   * Latest released version: https://gpumd.org/
   * Development version: https://gpumd.org/dev/
+  * [HotPP native CUDA potential for GPUMD and GPU-Sampling](doc/hotpp-native.md)
   * [GPU-Sampling OPES development runtime](doc/opes.md)
   * [GPU-Sampling TorchScript/AOTInductor deployment](doc/aoti.md)
 * For developers only:

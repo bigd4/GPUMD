@@ -21,6 +21,9 @@ The driver class calculating force and related quantities.
 #ifdef USE_NNAP
 #include "nnap.cuh"
 #endif
+#ifdef USE_HOTPP_NATIVE
+#include "hotpp_native.cuh"
+#endif
 #include "adp.cuh"
 #include "eam.cuh"
 #include "eam_alloy.cuh"
@@ -86,7 +89,7 @@ void Force::parse_potential(
   std::unique_ptr<Potential> potential;
   FILE* fid_potential = my_fopen(param[1], "r");
   char potential_name[100];
-  int count = fscanf(fid_potential, "%s", potential_name);
+  int count = fscanf(fid_potential, "%99s", potential_name);
   if (count != 1) {
     PRINT_INPUT_ERROR("reading error for potential file.");
   }
@@ -111,6 +114,15 @@ void Force::parse_potential(
   } else if (strcmp(potential_name, "fcp") == 0) {
     potential.reset(new FCP(fid_potential, num_types, number_of_atoms, box));
     is_fcp = true;
+  } else if (strcmp(potential_name, "hotpp_native") == 0) {
+#ifdef USE_HOTPP_NATIVE
+    if (num_param != 3) {
+      PRINT_INPUT_ERROR("Use potential <hotpp_native map> <model.hotpp>.");
+    }
+    potential.reset(new HotppNative(param[1], param[2], number_of_atoms));
+#else
+    PRINT_INPUT_ERROR("Rebuild with -DHOTPP_ROOT=/path/to/hotpp for hotpp_native.");
+#endif
 #ifdef USE_TORCH
   } else if (strcmp(potential_name, "hotpp") == 0) {
     potential.reset(new Hotpp(param[2], number_of_atoms));
