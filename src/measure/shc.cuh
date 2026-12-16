@@ -21,6 +21,11 @@ class Group;
 class SHC : public Property
 {
 public:
+  bool needs_per_atom_virial(int step) const override
+  {
+    return (step + 1) % sample_interval == 0;
+  }
+
   int group_num;         // number of groups
   int compute = 0;       // 0 = not computing shc; 1 = computing shc
   int group_method = -1; // -1 means not using a group method

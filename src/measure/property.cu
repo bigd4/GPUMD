@@ -15,7 +15,20 @@
 
 #include "property.cuh"
 #include <cstring>
+#include <unordered_set>
 
+
+bool Property::needs_per_atom_virial(int) const
+{
+  // These properties either ignore the physical virial or sum a whole
+  // component plane. In particular the XYZ header only needs the total.
+  static const std::unordered_set<std::string> total_only = {
+    "dump_thermo", "dump_position", "dump_velocity", "dump_force", "dump_restart",
+    "dump_exyz", "dump_netcdf", "dump_cg", "compute_adf", "compute_angular_rdf",
+    "compute_chunk", "compute_dpdt", "compute_dos", "compute_msd", "compute_orientorder",
+    "compute_rdf", "compute_sdc", "compute_viscosity", "lsqt"};
+  return total_only.count(property_name) == 0;
+}
 
 Property::Property(void)
 {

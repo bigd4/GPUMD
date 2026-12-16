@@ -127,6 +127,10 @@ public:
     GPU_Vector<double>& force,
     GPU_Vector<double>& virial);
 
+  // Only the MD driver may relax the per-atom contract, one force call at a time.
+  bool can_reduce_virial() const { return nep54_auto && !need_B_projection; }
+  void set_virial_reduction(bool reduce) { nep54_reduce = reduce; }
+
   const GPU_Vector<int>& get_NN_radial_ptr();
 
   const GPU_Vector<int>& get_NL_radial_ptr();
@@ -175,6 +179,11 @@ private:
     GPU_Vector<double>& force,
     GPU_Vector<double>& virial);
 
+  bool nep54_auto = false;
+  bool nep54_reduce = false;
+  bool nep54_trace = false;
+  bool nep54_enabled = false;
+  bool nep54_reported = false;
   bool has_dftd3 = false;
   void initialize_dftd3();
 };

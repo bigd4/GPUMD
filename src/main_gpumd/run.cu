@@ -24,6 +24,7 @@ Run simulation according to the inputs in the run.in file.
 #include "cohesive.cuh"
 #include "electron_stop.cuh"
 #include "force/force.cuh"
+#include "force/nep.cuh"
 #include "integrate/ensemble.cuh"
 #include "integrate/integrate.cuh"
 #include "measure/active.cuh"
@@ -290,6 +291,38 @@ void Run::execute_run_in()
   input.close();
 }
 
+// Both MD drivers use this path. Non-MD calls (observers, minimizers,
+// force probes and beads) keep the normal per-atom interface.
+void Run::compute_md_force(int step)
+{
+  NEP* nep = force.potentials.empty() ? nullptr : dynamic_cast<NEP*>(force.potentials[0].get());
+  const int type = integrate.type;
+  const bool bulk = (type >= 0 && type <= 6) || type == 11 || type == 12 ||
+                    type == -3 || type == -12;
+  bool reduce = nep && nep->can_reduce_virial() && bulk &&
+                !force.compute_hnemd_ && force.compute_hnemdec_ < 0;
+  if (reduce && step >= 0) {
+    for (const auto& property : measure.properties) {
+      if (property->needs_per_atom_virial(step)) {
+        reduce = false;
+        break;
+      }
+    }
+  }
+  if (reduce) nep->set_virial_reduction(true);
+  force.compute(
+    box,
+    atom.position_per_atom,
+    atom.type,
+    group,
+    atom.potential_per_atom,
+    atom.force_per_atom,
+    atom.virial_per_atom,
+    atom.velocity_per_atom,
+    atom.mass);
+  if (reduce) nep->set_virial_reduction(false);
+}
+
 void Run::perform_a_run()
 {
   integrate.initialize(time_step, atom, box, group, thermo, number_of_steps);
@@ -311,16 +344,7 @@ void Run::perform_a_run()
         atom.mass);
     }
   } else {
-    force.compute(
-      box,
-      atom.position_per_atom,
-      atom.type,
-      group,
-      atom.potential_per_atom,
-      atom.force_per_atom,
-      atom.virial_per_atom,
-      atom.velocity_per_atom,
-      atom.mass);
+    compute_md_force(-1);
   }
 
   double initial_time_step = time_step;
@@ -352,16 +376,7 @@ void Run::perform_a_run()
           atom.mass);
       }
     } else {
-      force.compute(
-        box,
-        atom.position_per_atom,
-        atom.type,
-        group,
-        atom.potential_per_atom,
-        atom.force_per_atom,
-        atom.virial_per_atom,
-        atom.velocity_per_atom,
-        atom.mass);
+      compute_md_force(step);
     }
 
     electron_stop.compute(time_step, atom);

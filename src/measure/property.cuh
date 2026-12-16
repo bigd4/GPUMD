@@ -36,6 +36,10 @@ public:
   std::string property_name = "";
   trajectory::Output binary_output;
 
+  // The step is zero-based, matching process(). Unknown properties retain
+  // the per-atom contract. Sampled readers override this for their own cadence.
+  virtual bool needs_per_atom_virial(int step) const;
+
   virtual void preprocess(
     const int number_of_steps,
     const double time_step,

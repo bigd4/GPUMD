@@ -50,6 +50,7 @@ public:
 
   void execute_run_in();
   virtual void perform_a_run();
+  void compute_md_force(int step);
   virtual void parse_one_keyword(std::vector<std::string>& tokens);
   std::string get_initial_structure_filename();
 

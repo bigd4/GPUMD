@@ -199,16 +199,7 @@ void GSRun::perform_a_run()
         atom.mass);
     }
   } else {
-    force.compute(
-      box,
-      atom.position_per_atom,
-      atom.type,
-      group,
-      atom.potential_per_atom,
-      atom.force_per_atom,
-      atom.virial_per_atom,
-      atom.velocity_per_atom,
-      atom.mass);
+    compute_md_force(-1);
   }
 
   if (p_cv_monitor) {
@@ -241,16 +232,7 @@ void GSRun::perform_a_run()
           atom.mass);
       }
     } else {
-      force.compute(
-        box,
-        atom.position_per_atom,
-        atom.type,
-        group,
-        atom.potential_per_atom,
-        atom.force_per_atom,
-        atom.virial_per_atom,
-        atom.velocity_per_atom,
-        atom.mass);
+      compute_md_force(step);
     }
 
     electron_stop.compute(time_step, atom);
