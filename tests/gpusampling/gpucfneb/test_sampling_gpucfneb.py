@@ -10,9 +10,16 @@ EXAMPLE_DIR = REPO_ROOT / "examples" / "gpucfneb" / "diamond_vacancy"
 NEB_STEPS = 5
 
 
-def _gpumd_executable() -> Path:
-    executable = os.environ.get("GPUMD_EXECUTABLE")
-    return Path(executable).resolve() if executable else REPO_ROOT / "src" / "gpumd"
+def _gpu_sampling_executable() -> Path:
+    executable = os.environ.get("GPU_SAMPLING_EXECUTABLE")
+    if executable:
+        return Path(executable).resolve()
+
+    name = "gpu-sampling.exe" if os.name == "nt" else "gpu-sampling"
+    for directory in (REPO_ROOT / "src", REPO_ROOT / "src" / "build"):
+        if (directory / name).is_file():
+            return directory / name
+    raise FileNotFoundError("Set GPU_SAMPLING_EXECUTABLE to the GPU-Sampling executable.")
 
 
 def _read_xyz_frame_sizes(filename: Path) -> list[int]:
@@ -42,7 +49,7 @@ def test_diamond_vacancy_example_runs(tmp_path):
     run_input.write_text(run_text.replace(original_command, f"neb_run fire 0.01 {NEB_STEPS}", 1))
 
     completed = subprocess.run(
-        [str(_gpumd_executable())],
+        [str(_gpu_sampling_executable())],
         cwd=case_dir,
         capture_output=True,
         text=True,

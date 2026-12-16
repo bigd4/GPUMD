@@ -1,3 +1,4 @@
+import os
 import pytest
 from typing import List
 from subprocess import run
@@ -85,7 +86,8 @@ def _load_active_files(path: str):
     return unc_out[:,1], forces, uncertain_structures, active_structures
 
 
-suite_path = 'gpumd/active'
+suite_path = Path(__file__).resolve().parent
+GPUMD = os.environ.get("GPUMD_EXECUTABLE", str(suite_path.parents[2] / "src" / "gpumd"))
 
 def test_active_no_threshold(tmp_path):
     """Run active learning with no threshold, such that all structures will be written."""
@@ -101,7 +103,7 @@ def test_active_no_threshold(tmp_path):
         f'{test_folder}/run.in'
     ]
     _copy_files(files, tmp_path)
-    run('/home/elindgren/repos/GPUMD/src/gpumd', cwd=tmp_path, check=True)
+    run(GPUMD, cwd=tmp_path, check=True)
     uncertainties, forces, structures, active_structures = _load_active_files(tmp_path)
     
     # Check that uncertainties and forces match with numpy and Python implementations
@@ -151,7 +153,7 @@ def test_active_no_threshold_every_tenth(tmp_path):
         f'{test_folder}/run.in'
     ]
     _copy_files(files, tmp_path)
-    run('/home/elindgren/repos/GPUMD/src/gpumd', cwd=tmp_path, check=True)
+    run(GPUMD, cwd=tmp_path, check=True)
     uncertainties, forces, structures, active_structures = _load_active_files(tmp_path)
     
     # Check that the length of dumped uncertainties is 10
@@ -199,7 +201,7 @@ def test_active_low_threshold(tmp_path):
         f'{test_folder}/run.in'
     ]
     _copy_files(files, tmp_path)
-    run('/home/elindgren/repos/GPUMD/src/gpumd', cwd=tmp_path, check=True)
+    run(GPUMD, cwd=tmp_path, check=True)
     uncertainties, _, structures, active_structures = _load_active_files(tmp_path)
     
     # Make sure that there are equally many observer structures as uncertainties
@@ -227,7 +229,7 @@ def test_active_high_threshold(tmp_path):
         f'{test_folder}/run.in'
     ]
     _copy_files(files, tmp_path)
-    run('/home/elindgren/repos/GPUMD/src/gpumd', cwd=tmp_path, check=True)
+    run(GPUMD, cwd=tmp_path, check=True)
     uncertainties, _, structures, active_structures = _load_active_files(tmp_path)
     
     # Make sure that there are equally many observer structures as uncertainties
@@ -256,7 +258,7 @@ def test_active_no_velocities_or_forces(tmp_path):
         f'{test_folder}/run.in'
     ]
     _copy_files(files, tmp_path)
-    run('/home/elindgren/repos/GPUMD/src/gpumd', cwd=tmp_path, check=True)
+    run(GPUMD, cwd=tmp_path, check=True)
     uncertainties, forces, structures, active_structures = _load_active_files(tmp_path)
     
     # Check that uncertainties and forces match with numpy and Python implementations
@@ -307,7 +309,7 @@ def test_active_dump_observer_average(tmp_path_factory):
     ]
     tmp_path = tmp_path_factory.mktemp('no_threshold')
     _copy_files(files, tmp_path)
-    run('/home/elindgren/repos/GPUMD/src/gpumd', cwd=tmp_path, check=True)
+    run(GPUMD, cwd=tmp_path, check=True)
     expected_uncertainties, _, _, _ = _load_active_files(tmp_path)
     
     test_folder = 'dump_observer_no_observer/'
@@ -323,7 +325,7 @@ def test_active_dump_observer_average(tmp_path_factory):
     ]
     tmp_path = tmp_path_factory.mktemp('average')
     _copy_files(files, tmp_path)
-    run('/home/elindgren/repos/GPUMD/src/gpumd', cwd=tmp_path, check=True)
+    run(GPUMD, cwd=tmp_path, check=True)
     uncertainties, _, _, _ = _load_active_files(tmp_path)
 
     atol = 1e-8  # Anything smaller is considered ~0
