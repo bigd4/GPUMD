@@ -25,7 +25,9 @@ The abstract base class (ABC) for the ensemble classes.
 
 Ensemble::Ensemble(void)
 {
-  // nothing now
+  // Group temperature output includes both heat-bath counters, even in NVE.
+  energy_transferred[0] = 0.0;
+  energy_transferred[1] = 0.0;
 }
 
 Ensemble::~Ensemble(void)
