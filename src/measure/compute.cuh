@@ -22,6 +22,11 @@
 class Compute : public Property
 {
 public:
+  bool needs_per_atom_virial(int step) const override
+  {
+    return (compute_virial || compute_jp) && (step + 1) % sample_interval == 0;
+  }
+
   int compute_temperature = 0;
   int compute_potential = 0;
   int compute_force = 0;

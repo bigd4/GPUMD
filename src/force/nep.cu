@@ -27,6 +27,10 @@ heat transport, Phys. Rev. B. 104, 104309 (2021).
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
 #include "utilities/nep_utilities.cuh"
+#if !defined(USE_HIP) && !defined(USE_KEPLER)
+#include "nep54.cuh"
+#endif
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -352,6 +356,15 @@ NEP::NEP(const char* file_potential, const int num_atoms)
   nep_data.cpu_NN_angular.resize(num_atoms);
 
   initialize_dftd3();
+#if !defined(USE_HIP) && !defined(USE_KEPLER)
+  if (nep54::requested()) {
+    nep54_enabled = nep54::compatible(paramb, annmb, zbl, L_max_4body, L_max_5body);
+    nep54_auto = nep54_enabled && nep54::automatic();
+    const char* trace = std::getenv("GPUMD_NEP54_TRACE");
+    nep54_trace = trace && std::strcmp(trace, "1") == 0;
+    if (!nep54_enabled) printf("NEP54: incompatible potential, using original kernels.\n");
+  }
+#endif
   B_projection_size = annmb.num_neurons1 * (annmb.dim + 2);
 }
 
@@ -969,23 +982,41 @@ void NEP::compute_large_box(
     type, 
     position_per_atom);
 
-  find_neighbor_list_large_box<<<grid_size, BLOCK_SIZE>>>(
-    paramb,
-    N,
-    N1,
-    N2,
-    box,
-    type.data(),
-    position_per_atom.data(),
-    position_per_atom.data() + N,
-    position_per_atom.data() + N * 2,
-    neighbor.NN.data(),
-    neighbor.NL.data(),
-    nep_data.NN_radial.data(),
-    nep_data.NL_radial.data(),
-    nep_data.NN_angular.data(),
-    nep_data.NL_angular.data());
-  GPU_CHECK_KERNEL
+#if !defined(USE_HIP) && !defined(USE_KEPLER)
+  const bool fused = nep54_enabled && !need_B_projection && N1 == 0 && N2 == N;
+  if (fused) {
+    if (!nep54_reported) {
+      printf("NEP54: fused CUDA kernels active (large box).\n");
+      nep54_reported = true;
+    }
+    nep54::filter<<<grid_size, BLOCK_SIZE>>>(
+      N, std::min(paramb.MN_radial, paramb.MN_angular), box, position_per_atom.data(),
+      neighbor.NN.data(), neighbor.NL.data(),
+      nep_data.NN_radial.data(), nep_data.NL_radial.data(),
+      nep_data.NN_angular.data(), nep_data.NL_angular.data(),
+      nep_data.f12x.data(), nep_data.f12y.data(), nep_data.f12z.data());
+    GPU_CHECK_KERNEL
+  } else
+#endif
+  {
+    find_neighbor_list_large_box<<<grid_size, BLOCK_SIZE>>>(
+      paramb,
+      N,
+      N1,
+      N2,
+      box,
+      type.data(),
+      position_per_atom.data(),
+      position_per_atom.data() + N,
+      position_per_atom.data() + N * 2,
+      neighbor.NN.data(),
+      neighbor.NL.data(),
+      nep_data.NN_radial.data(),
+      nep_data.NL_radial.data(),
+      nep_data.NN_angular.data(),
+      nep_data.NL_angular.data());
+    GPU_CHECK_KERNEL
+  }
 
   static int num_calls = 0;
   if (num_calls++ % 1000 == 0) {
@@ -1008,6 +1039,28 @@ void NEP::compute_large_box(
                 << std::endl;
     output_file.close();
   }
+
+#if !defined(USE_HIP) && !defined(USE_KEPLER)
+  if (fused) {
+    nep54::Data data{
+      N, type.data(), nep_data.NN_radial.data(), nep_data.NL_radial.data(),
+      nep_data.f12x.data(), nep_data.f12y.data(), nep_data.f12z.data(), annmb.c, annmb.q_scaler,
+      nep_data.sum_fxyz.data(), nep_data.Fp.data(), potential_per_atom.data(),
+      force_per_atom.data(), virial_per_atom.data()};
+    nep54::describe<<<dim3((N+63)/64, 3), 64>>>(data);
+    GPU_CHECK_KERNEL
+    nep54::network<<<(N+127)/128, 128>>>(data, annmb);
+    GPU_CHECK_KERNEL
+    if (nep54_trace) printf("NEP54 virial: %s\n", nep54_reduce ? "total" : "per-atom");
+    if (nep54_reduce) {
+      nep54::backward<nep54::Scaling><<<(N+15)/16, 128>>>(data);
+    } else {
+      nep54::backward<nep54::SiteVirial><<<(N+15)/16, 128>>>(data);
+    }
+    GPU_CHECK_KERNEL
+    return;
+  }
+#endif
 
   bool is_polarizability = paramb.model_type == 2;
   find_descriptor<<<grid_size, BLOCK_SIZE>>>(

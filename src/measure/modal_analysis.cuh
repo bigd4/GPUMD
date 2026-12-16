@@ -39,6 +39,11 @@ GPUMD Contributing author: Alexander Gabourie (Stanford University)
 class MODAL_ANALYSIS : public Property
 {
 public:
+  bool needs_per_atom_virial(int step) const override
+  {
+    return (step + 1) % sample_interval == 0;
+  }
+
   // Bookkeeping variables
   int compute = 0;
   int method = NO_METHOD; // Method to compute

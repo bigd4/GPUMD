@@ -26,6 +26,11 @@
 class Dump_Shock_NEMD : public Property
 {
 public:
+  bool needs_per_atom_virial(int step) const override
+  {
+    return dump_ && step % dump_interval_ == 0;
+  }
+
   Dump_Shock_NEMD(const char** param, int num_param);
   void parse(const char** param, int num_param);
   virtual void preprocess(

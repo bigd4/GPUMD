@@ -25,6 +25,11 @@ class Group;
 class Dump_XYZ : public Property
 {
 public:
+  bool needs_per_atom_virial(int step) const override
+  {
+    return quantities.has_virial_ && (step + 1) % dump_interval_ == 0;
+  }
+
   Dump_XYZ(const char** param, int num_param, const std::vector<Group>& groups, Atom& atom);
   void parse(const char** param, int num_param, const std::vector<Group>& groups);
   virtual void preprocess(

@@ -20,6 +20,11 @@
 class HAC : public Property
 {
 public:
+  bool needs_per_atom_virial(int step) const override
+  {
+    return (step + 1) % sample_interval == 0;
+  }
+
   HAC(const char**, int);
 
   int compute = 0;
