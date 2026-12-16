@@ -1,30 +1,44 @@
 # FastNEP for GPUMD and GPU-Sampling
 
-The optional CUDA path evaluates the complete NEP4 model and uses the existing
+The optional CUDA path evaluates the complete NEP3, NEP4 or NEP5 energy model using the existing
 GPUMD neighbor search and integrator. It needs no new input keywords, weights
 or dependencies. Run one of the following from a calculation directory.
 
 ```sh
-GPUMD_NEP54=auto /path/to/gpumd
-GPUMD_NEP54=auto /path/to/gpu-sampling
+GPUMD_FASTNEP=auto /path/to/gpumd
+GPUMD_FASTNEP=auto /path/to/gpu-sampling
 ```
 
 Both drivers also accept their usual input filenames and options.
-The model must be a two-species NEP4 energy model without ZBL, with both
-cutoffs equal to 5 Å for both species, `n_max 8 8`, `basis_size 8 8`,
-`l_max 4 2 0` and `ANN 50 0`. The actual coefficients are loaded at runtime.
-Small boxes, unsupported models, B projection, partitioned force ranges and
-the separate multi-GPU implementation keep their original computation.
+The potential file selects the ordered type pairs, radial and angular
+orders, independent basis sizes, pair cutoffs, descriptor count and network
+width. One or more species are supported up to the GPUMD element limit.
+The kernels use the loaded weights, including the shared network in NEP3
+and the type-specific bias in NEP5. ZBL uses the original additive kernel.
 
-| GPUMD_NEP54 | Behavior for a supported single-GPU force call |
+The fast path covers standard single-GPU, large-cell energy models with
+three-body degree 1–8, optionally the degree-2 four-body invariant (degree
+at least 2) and then the degree-1 five-body invariant. GPUMD's limits on
+basis sizes and descriptor counts still apply. For example, both a 54-input
+network with equal cutoffs and a 56-input network with 8 Å and 6 Å cutoffs
+use fused evaluation. Other sizes use the same algorithm with runtime loop
+bounds. The MIC workspace uses the larger neighbor capacity when enabled.
+Small boxes, B projection, partitioned force ranges, non-energy models,
+unsupported layouts and the separate multi-GPU implementation keep their
+original computation.
+
+| GPUMD_FASTNEP | Behavior for a supported single-GPU force call |
 |---|---|
 | unset or `0` | Original implementation |
 | `1` | Fused kernels with all nine per-atom virial components |
 | `auto` or `global` | Fused kernels with automatic virial selection during MD |
 
-The activation message is printed on the first eligible large-box evaluation.
-Set `GPUMD_NEP54_TRACE=1` only for diagnosis. It reports the virial route for
-each fused call, including the initial force evaluation before each run.
+The first eligible evaluation prints `FastNEP: fused CUDA kernels active`
+with its NEP version, species count and network dimensions. Set
+`GPUMD_FASTNEP_TRACE=1` for the virial route on each fused call, including
+the initial force evaluation before each run. The legacy `GPUMD_NEP54`
+and `GPUMD_NEP54_TRACE` variables remain aliases. Each new variable takes
+precedence over its corresponding alias.
 
 ## Virial contract
 
@@ -49,7 +63,7 @@ values. A new measurement that reads individual virials must retain that
 default or override `needs_per_atom_virial(step)` with its precise schedule.
 A new driver should only request reduction after auditing all its consumers.
 
-The fused kernels share radial basis evaluation across three orders, reuse
+The fused kernels share basis evaluation across adjacent orders, reuse
 angular moment derivatives at a center, and compute radial and angular forces
 together. No model approximation or cross-step force reuse is involved.
 Floating-point order changes, so trajectories can diverge over time.
@@ -59,11 +73,17 @@ Floating-point order changes, so trajectories can diverge over time.
 ```sh
 python tests/fastnep/check_fastnep.py --binary /path/to/gpumd
 python tests/fastnep/check_fastnep.py --binary /path/to/gpu-sampling
+python tests/fastnep/check_layouts.py --binary /path/to/gpumd
+python tests/fastnep/check_layouts.py --binary /path/to/gpumd --potential nep.txt --model model.xyz
 ```
 
-The checker requires NumPy and a CUDA GPU. It generates numerical test data.
-Use `--potential /path/to/nep.txt` for an additional check with a matching
+The checkers require NumPy and a CUDA GPU. They generate numerical test data.
+Use `check_fastnep.py --potential /path/to/nep.txt` for a check with a matching
 Ga/N model. Each run writes a fresh directory with traces, inputs and
 comparisons. The test checks pressure, global and per-atom XYZ values, mixed
 output intervals, consecutive runs, group measurements, an incomplete final
-block, a small box and an incompatible cutoff.
+block, a small box and changed cutoffs. The layout checker tests multiple
+species counts and network sizes, unequal and type-dependent cutoffs, ZBL,
+partial order groups, and all eight angular degrees. Its optional inputs
+must form a compatible large-cell system. It compares total and per-atom
+output against the original kernels and checks that the selected path ran.

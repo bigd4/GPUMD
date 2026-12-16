@@ -28,7 +28,7 @@ heat transport, Phys. Rev. B. 104, 104309 (2021).
 #include "utilities/gpu_macro.cuh"
 #include "utilities/nep_utilities.cuh"
 #if !defined(USE_HIP) && !defined(USE_KEPLER)
-#include "nep54.cuh"
+#include "fastnep.cuh"
 #endif
 #include <algorithm>
 #include <cstring>
@@ -341,9 +341,22 @@ NEP::NEP(const char* file_potential, const int num_atoms)
     zbl.num_types = paramb.num_types;
   }
 
-  nep_data.f12x.resize(num_atoms * paramb.MN_angular);
-  nep_data.f12y.resize(num_atoms * paramb.MN_angular);
-  nep_data.f12z.resize(num_atoms * paramb.MN_angular);
+#if !defined(USE_HIP) && !defined(USE_KEPLER)
+  if (fastnep::requested()) {
+    fastnep_enabled = fastnep::compatible(paramb, annmb, L_max_4body, L_max_5body);
+    fastnep_auto = fastnep_enabled && fastnep::automatic();
+    const char* trace = std::getenv("GPUMD_FASTNEP_TRACE");
+    if (!trace) trace = std::getenv("GPUMD_NEP54_TRACE");
+    fastnep_trace = trace && std::strcmp(trace, "1") == 0;
+    if (!fastnep_enabled) printf("FastNEP: incompatible potential, using original kernels.\n");
+  }
+#endif
+  // The fused kernel stores MIC vectors in radial neighbor order.
+  const size_t capacity = fastnep_enabled ? std::max(paramb.MN_radial, paramb.MN_angular)
+                                          : paramb.MN_angular;
+  nep_data.f12x.resize(num_atoms * capacity);
+  nep_data.f12y.resize(num_atoms * capacity);
+  nep_data.f12z.resize(num_atoms * capacity);
   neighbor.initialize(rc, num_atoms, paramb.MN_radial);
   nep_data.NN_radial.resize(num_atoms);
   nep_data.NL_radial.resize(num_atoms * paramb.MN_radial);
@@ -356,23 +369,17 @@ NEP::NEP(const char* file_potential, const int num_atoms)
   nep_data.cpu_NN_angular.resize(num_atoms);
 
   initialize_dftd3();
-#if !defined(USE_HIP) && !defined(USE_KEPLER)
-  if (nep54::requested()) {
-    nep54_enabled = nep54::compatible(paramb, annmb, zbl, L_max_4body, L_max_5body);
-    nep54_auto = nep54_enabled && nep54::automatic();
-    const char* trace = std::getenv("GPUMD_NEP54_TRACE");
-    nep54_trace = trace && std::strcmp(trace, "1") == 0;
-    if (!nep54_enabled) printf("NEP54: incompatible potential, using original kernels.\n");
-  }
-#endif
   B_projection_size = annmb.num_neurons1 * (annmb.dim + 2);
 }
 
 void NEP::resize(const int num_atoms){
   N2 = num_atoms;
-  nep_data.f12x.resize(num_atoms * paramb.MN_angular);
-  nep_data.f12y.resize(num_atoms * paramb.MN_angular);
-  nep_data.f12z.resize(num_atoms * paramb.MN_angular);
+  // The fused kernel stores MIC vectors in radial neighbor order.
+  const size_t capacity = fastnep_enabled ? std::max(paramb.MN_radial, paramb.MN_angular)
+                                          : paramb.MN_angular;
+  nep_data.f12x.resize(num_atoms * capacity);
+  nep_data.f12y.resize(num_atoms * capacity);
+  nep_data.f12z.resize(num_atoms * capacity);
   neighbor.initialize(rc, num_atoms, paramb.MN_radial);
   nep_data.NN_radial.resize(num_atoms);
   nep_data.NL_radial.resize(num_atoms * paramb.MN_radial);
@@ -983,14 +990,15 @@ void NEP::compute_large_box(
     position_per_atom);
 
 #if !defined(USE_HIP) && !defined(USE_KEPLER)
-  const bool fused = nep54_enabled && !need_B_projection && N1 == 0 && N2 == N;
+  const bool fused = fastnep_enabled && !need_B_projection && N1 == 0 && N2 == N;
   if (fused) {
-    if (!nep54_reported) {
-      printf("NEP54: fused CUDA kernels active (large box).\n");
-      nep54_reported = true;
+    if (!fastnep_reported) {
+      printf("FastNEP: fused CUDA kernels active (NEP%d, %d types, %d-%d-1, large box).\n",
+             paramb.version, paramb.num_types, annmb.dim, annmb.num_neurons1);
+      fastnep_reported = true;
     }
-    nep54::filter<<<grid_size, BLOCK_SIZE>>>(
-      N, std::min(paramb.MN_radial, paramb.MN_angular), box, position_per_atom.data(),
+    fastnep::filter<<<grid_size, BLOCK_SIZE>>>(
+      N, paramb, type.data(), box, position_per_atom.data(),
       neighbor.NN.data(), neighbor.NL.data(),
       nep_data.NN_radial.data(), nep_data.NL_radial.data(),
       nep_data.NN_angular.data(), nep_data.NL_angular.data(),
@@ -1042,107 +1050,99 @@ void NEP::compute_large_box(
 
 #if !defined(USE_HIP) && !defined(USE_KEPLER)
   if (fused) {
-    nep54::Data data{
+    fastnep::Data data{
       N, type.data(), nep_data.NN_radial.data(), nep_data.NL_radial.data(),
       nep_data.f12x.data(), nep_data.f12y.data(), nep_data.f12z.data(), annmb.c, annmb.q_scaler,
       nep_data.sum_fxyz.data(), nep_data.Fp.data(), potential_per_atom.data(),
       force_per_atom.data(), virial_per_atom.data()};
-    nep54::describe<<<dim3((N+63)/64, 3), 64>>>(data);
-    GPU_CHECK_KERNEL
-    nep54::network<<<(N+127)/128, 128>>>(data, annmb);
-    GPU_CHECK_KERNEL
-    if (nep54_trace) printf("NEP54 virial: %s\n", nep54_reduce ? "total" : "per-atom");
-    if (nep54_reduce) {
-      nep54::backward<nep54::Scaling><<<(N+15)/16, 128>>>(data);
-    } else {
-      nep54::backward<nep54::SiteVirial><<<(N+15)/16, 128>>>(data);
-    }
-    GPU_CHECK_KERNEL
-    return;
-  }
+    if (fastnep_trace) printf("FastNEP virial: %s\n", fastnep_reduce ? "total" : "per-atom");
+    fastnep::evaluate(data, paramb, annmb, fastnep_reduce);
+  } else
 #endif
+  {
+    bool is_polarizability = paramb.model_type == 2;
+    find_descriptor<<<grid_size, BLOCK_SIZE>>>(
+      paramb,
+      annmb,
+      N,
+      N1,
+      N2,
+      box,
+      nep_data.NN_radial.data(),
+      nep_data.NL_radial.data(),
+      nep_data.NN_angular.data(),
+      nep_data.NL_angular.data(),
+      type.data(),
+      position_per_atom.data(),
+      position_per_atom.data() + N,
+      position_per_atom.data() + N * 2,
+      is_polarizability,
+      potential_per_atom.data(),
+      nep_data.Fp.data(),
+      virial_per_atom.data(),
+      nep_data.sum_fxyz.data(),
+      need_B_projection,
+      B_projection,
+      B_projection_size);
+    GPU_CHECK_KERNEL
 
-  bool is_polarizability = paramb.model_type == 2;
-  find_descriptor<<<grid_size, BLOCK_SIZE>>>(
-    paramb,
-    annmb,
-    N,
-    N1,
-    N2,
-    box,
-    nep_data.NN_radial.data(),
-    nep_data.NL_radial.data(),
-    nep_data.NN_angular.data(),
-    nep_data.NL_angular.data(),
-    type.data(),
-    position_per_atom.data(),
-    position_per_atom.data() + N,
-    position_per_atom.data() + N * 2,
-    is_polarizability,
-    potential_per_atom.data(),
-    nep_data.Fp.data(),
-    virial_per_atom.data(),
-    nep_data.sum_fxyz.data(),
-    need_B_projection,
-    B_projection,
-    B_projection_size);
-  GPU_CHECK_KERNEL
+    bool is_dipole = paramb.model_type == 1;
+    find_force_radial<<<grid_size, BLOCK_SIZE>>>(
+      paramb,
+      annmb,
+      N,
+      N1,
+      N2,
+      box,
+      nep_data.NN_radial.data(),
+      nep_data.NL_radial.data(),
+      type.data(),
+      position_per_atom.data(),
+      position_per_atom.data() + N,
+      position_per_atom.data() + N * 2,
+      nep_data.Fp.data(),
+      is_dipole,
+      force_per_atom.data(),
+      force_per_atom.data() + N,
+      force_per_atom.data() + N * 2,
+      virial_per_atom.data());
+    GPU_CHECK_KERNEL
 
-  bool is_dipole = paramb.model_type == 1;
-  find_force_radial<<<grid_size, BLOCK_SIZE>>>(
-    paramb,
-    annmb,
-    N,
-    N1,
-    N2,
-    box,
-    nep_data.NN_radial.data(),
-    nep_data.NL_radial.data(),
-    type.data(),
-    position_per_atom.data(),
-    position_per_atom.data() + N,
-    position_per_atom.data() + N * 2,
-    nep_data.Fp.data(),
-    is_dipole,
-    force_per_atom.data(),
-    force_per_atom.data() + N,
-    force_per_atom.data() + N * 2,
-    virial_per_atom.data());
-  GPU_CHECK_KERNEL
+    find_partial_force_angular<<<grid_size, BLOCK_SIZE>>>(
+      paramb,
+      annmb,
+      N,
+      N1,
+      N2,
+      box,
+      nep_data.NN_angular.data(),
+      nep_data.NL_angular.data(),
+      type.data(),
+      position_per_atom.data(),
+      position_per_atom.data() + N,
+      position_per_atom.data() + N * 2,
+      nep_data.Fp.data(),
+      nep_data.sum_fxyz.data(),
+      nep_data.f12x.data(),
+      nep_data.f12y.data(),
+      nep_data.f12z.data());
+    GPU_CHECK_KERNEL
 
-  find_partial_force_angular<<<grid_size, BLOCK_SIZE>>>(
-    paramb,
-    annmb,
-    N,
-    N1,
-    N2,
-    box,
-    nep_data.NN_angular.data(),
-    nep_data.NL_angular.data(),
-    type.data(),
-    position_per_atom.data(),
-    position_per_atom.data() + N,
-    position_per_atom.data() + N * 2,
-    nep_data.Fp.data(),
-    nep_data.sum_fxyz.data(),
-    nep_data.f12x.data(),
-    nep_data.f12y.data(),
-    nep_data.f12z.data());
-  GPU_CHECK_KERNEL
+    find_properties_many_body(
+      box,
+      nep_data.NN_angular.data(),
+      nep_data.NL_angular.data(),
+      nep_data.f12x.data(),
+      nep_data.f12y.data(),
+      nep_data.f12z.data(),
+      is_dipole,
+      position_per_atom,
+      force_per_atom,
+      virial_per_atom);
+    GPU_CHECK_KERNEL
+  }
 
-  find_properties_many_body(
-    box,
-    nep_data.NN_angular.data(),
-    nep_data.NL_angular.data(),
-    nep_data.f12x.data(),
-    nep_data.f12y.data(),
-    nep_data.f12z.data(),
-    is_dipole,
-    position_per_atom,
-    force_per_atom,
-    virial_per_atom);
-  GPU_CHECK_KERNEL
-
+  // ZBL is additive and uses the original, independently filtered angular list.
   if (zbl.enabled) {
     find_force_ZBL<<<grid_size, BLOCK_SIZE>>>(
       paramb,

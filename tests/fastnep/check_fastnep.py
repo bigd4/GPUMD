@@ -75,7 +75,7 @@ def main():
         'groups': (nve+'compute 0 3 1 virial jp\nrun 6\n', 'TTTATTA'),
         'nonlocal': (nve+'compute 0 1 1 temperature potential\nrun 3\n', 'TTTT'),
         'small': (nve+plain+'run 3\n', ''),
-        'fallback': (nve+plain+'run 3\n', ''),
+        'changed_cutoff': (nve+plain+'run 3\n', 'TTTT'),
     }
     if args.bias:
         cases['bias'] = (f'MetaD {args.bias.absolute()} GAScfg.yaml\n'+npt+plain+'run 5\n','TTTTTT')
@@ -87,7 +87,7 @@ def main():
             d.mkdir(parents=True)
             (d/'model.xyz').write_text(model(2 if case == 'small' else 4, odd=case!='small'))
             pot = model_text
-            if case == 'fallback':
+            if case == 'changed_cutoff':
                 pot = re.sub(r'(?m)^cutoff\s+\S+\s+\S+', 'cutoff 4.9 4.9', pot)
                 assert pot != model_text
             (d/'nep.txt').write_text(pot)
@@ -96,13 +96,13 @@ def main():
                 (d/'GAScfg.yaml').write_text('n_atoms: 511\ncv_size: 1\nmax_neighbors: 128\n'
                     'neighbor_rc: 5\ncv_log_interval: 1\ncv_storage_interval: 100\nmax_cv_nums: 100\n')
             run = subprocess.run([binary], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 text=True, env=dict(os.environ, GPUMD_NEP54=mode,
-                                                       GPUMD_NEP54_TRACE='1'), timeout=120)
+                                 text=True, env=dict(os.environ, GPUMD_FASTNEP=mode,
+                                                     GPUMD_FASTNEP_TRACE='1'), timeout=120)
             (d/'run.log').write_text(run.stdout)
             if run.returncode:
                 raise RuntimeError(f'{d}\n{run.stdout[-1200:]}')
             actual = ''.join('T' if t=='total' else 'A' for t in
-                             re.findall(r'NEP54 virial: (total|per-atom)', run.stdout))
+                             re.findall(r'FastNEP virial: (total|per-atom)', run.stdout))
             expected = {'0':'', '1':'A'*len(route), 'auto':route}[mode]
             assert expected == actual, (case,mode,expected,actual)
             parts = {'thermo':np.loadtxt(d/'thermo.out',ndmin=2)}
