@@ -23,6 +23,9 @@ neighbor list.
 #include <thrust/execution_policy.h>
 #include <thrust/scan.h>
 #include <cstring>
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
 
 static __device__ void find_cell_id(
   const Box& box,
@@ -787,6 +790,8 @@ void Neighbor::find_neighbor_global(
       NN,
       NL);
 
+    periodic_build = box.pbc_x && box.pbc_y && box.pbc_z;
+    std::copy_n(box.cpu_h, 9, build_cell);
     gpu_update_xyz0<<<(N - 1) / 128 + 1, 128>>>(
       N, 
       x, 
@@ -797,6 +802,37 @@ void Neighbor::find_neighbor_global(
       z0.data());
     GPU_CHECK_KERNEL
   }
+}
+
+// The skin check bounds two atom displacements by one skin. For atoms wrapped
+// in the build cell, the extra change of an image vector is bounded by the
+// sum of absolute changes of the cell entries (at most one image per axis).
+bool Neighbor::covers_cv(const Box& box, double requested, double min_rc, double max_rc) const
+{
+  if (!periodic_build || !box.pbc_x || !box.pbc_y || !box.pbc_z ||
+      !(requested > 0.0 && requested < min_rc)) {
+    return false;
+  }
+
+  double min_height = DBL_MAX;
+  const double volume = box.get_volume();
+  for (int i = 0; i < 3; ++i) {
+    const double height = volume / box.get_area(i);
+    if (!(height > 2.5 * (max_rc + skin))) {
+      return false; // NEP uses different storage for small boxes.
+    }
+    min_height = std::min(min_height, height);
+  }
+  double delta = 0.0, size = 0.0;
+  for (int i = 0; i < 9; ++i) {
+    delta += std::abs(box.cpu_h[i] - build_cell[i]);
+    size += std::abs(box.cpu_h[i]);
+  }
+  // NEP filters in FP32. Leave room for the two MIC transforms and the
+  // distance calculation. A near tie must use the independent FP64 search.
+  const double margin = 128.0 * FLT_EPSILON * size * (1.0 + size / min_height);
+  const double reach = requested + delta + margin;
+  return reach < min_rc && reach + skin < min_height;
 }
 
 void Neighbor::find_local_neighbor_from_global(
@@ -823,6 +859,7 @@ void Neighbor::find_local_neighbor_from_global(
 
 void Neighbor::initialize(const double rc, const int num_atoms, const int num_neighbors)
 {
+  periodic_build = false;
   const double rc_plus_skin = rc + skin;
   const int MN = num_neighbors * rc_plus_skin * rc_plus_skin * rc_plus_skin / (rc * rc * rc);
   NN.resize(num_atoms);

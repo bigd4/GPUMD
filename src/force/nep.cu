@@ -1886,6 +1886,22 @@ void NEP::compute(
   }
 }
 
+bool NEP::can_supply_cv(const Box& box, int n, double cutoff) const
+{
+  if (n <= 0 || N1 != 0 || N2 != n || paramb.model_type != 0 ||
+      nep_data.NN_radial.size() != size_t(n) ||
+      nep_data.NL_radial.size() != size_t(n) * paramb.MN_radial) {
+    return false;
+  }
+  // A type-pair cutoff is the mean of two per-species cutoffs. The maximum
+  // radial cutoff alone is not sufficient to cover all CV pairs.
+  double min_rc = paramb.rc_radial_max;
+  for (int t = 0; t < paramb.num_types; ++t) {
+    min_rc = std::min(min_rc, double(paramb.rc_radial[t]));
+  }
+  return neighbor.covers_cv(box, cutoff, min_rc, paramb.rc_radial_max);
+}
+
 const GPU_Vector<int>& NEP::get_NN_radial_ptr() { return nep_data.NN_radial; }
 
 const GPU_Vector<int>& NEP::get_NL_radial_ptr() { return nep_data.NL_radial; }

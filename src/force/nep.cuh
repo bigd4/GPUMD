@@ -131,6 +131,8 @@ public:
   bool can_reduce_virial() const { return fastnep_auto && !need_B_projection; }
   void set_virial_reduction(bool reduce) { fastnep_reduce = reduce; }
 
+  // Only meaningful immediately after this NEP ran on the same coordinates.
+  bool can_supply_cv(const Box& box, int n, double cutoff) const;
   const GPU_Vector<int>& get_NN_radial_ptr();
 
   const GPU_Vector<int>& get_NL_radial_ptr();
